@@ -9,4 +9,9 @@
 //   projectId: '...',
 //   appId: '...',
 // };
-export const FIREBASE_CONFIG = null;
+export const FIREBASE_CONFIG = {
+  apiKey: 'AIzaSyBKEoo6zi7_42PgUyD9E1Z032fVGG1uVPw',
+  authDomain: 'cena-nochebuena.firebaseapp.com',
+  databaseURL: 'https://cena-nochebuena-default-rtdb.europe-west1.firebasedatabase.app',
+  projectId: 'cena-nochebuena',
+};
