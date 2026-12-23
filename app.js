@@ -19,13 +19,13 @@ const PH = {
 };
 const DEF_FORM = {
   teams: [{ name: DEF_NAMES[0], n: 4 }, { name: DEF_NAMES[1], n: 4 }],
-  songsPer: 1, chars: 3, films: 4, filmSecs: 120,
+  songsPer: 1, chars: 3, films: 4, filmSecs: 60,
   stopRounds: 3, stopSecs: 90, stopCats: 7,
   base: 60, sSong: 5, sChar: 10, sFilm: 5, sStop: 1,
 };
 // [mínimo, máximo, paso]
 const LIM = {
-  n: [1, 15], songsPer: [0, 3], chars: [0, 8], films: [0, 10], filmSecs: [30, 300, 15],
+  n: [1, 15], songsPer: [0, 3], chars: [0, 8], films: [0, 10], filmSecs: [20, 180, 10],
   stopRounds: [0, 6], stopSecs: [30, 180, 15], stopCats: [4, 10],
   base: [0, 180, 10], sSong: [1, 20], sChar: [5, 30, 5], sFilm: [1, 20], sStop: [1, 5],
 };
@@ -65,6 +65,12 @@ function pickUnseen(kind, pool, count, exclude = []) {
   return out;
 }
 
+// Identificador de este dispositivo: sirve para reservar equipo.
+const ID = store.get('nb_id', null) || Math.random().toString(36).slice(2, 10);
+store.set('nb_id', ID);
+const taken = (t) => { const o = L.room && L.room['eq' + t]; return !!o && o !== ID; };
+const claim = (t) => sync.txKey(L.code, 'eq' + t, (cur) => (cur && cur !== ID ? undefined : ID), true);
+
 // ───────────────────────── Estado local ─────────────────────────
 const L = {
   screen: 'home', // home | create | game
@@ -85,7 +91,7 @@ function newCore(f) {
   const deck = {
     songs: deal('songs', CANCIONES.length, f.teams.map((t) => t.n * f.songsPer)),
     chars: deal('chars', PERSONAJES.length, each(f.chars)),
-    films: deal('films', PELICULAS.length, each(f.films)),
+    films: deal('films', PELICULAS.length, each(f.films * 4)), // 4 opciones por ronda
     letters: pickUnseen('letters', STOP_LETRAS.length, f.stopRounds),
     cats: [...STOP_FIJAS.slice(0, f.stopCats), ...shuffle(STOP_EXTRA).slice(0, Math.max(0, f.stopCats - STOP_FIJAS.length))],
     rosco: f.teams.map(() => []),
@@ -132,10 +138,15 @@ function startTurns(c) {
 function beginTurn(c) {
   const st = c.st;
   st.stage = 'play'; st.i = 0; st.clue = 0;
-  if (c.ph === 'films') {
-    st.queue = c.deck.films[st.team].map((_, i) => i);
-    st.endsAt = sync.now() + c.cfg.filmSecs * 1000;
-  }
+  st.pick = null; // mímica: opción elegida en esta ronda
+}
+const filmRounds = (c, t) => c.deck.films[t].length / 4;
+function filmDone(c, ok) {
+  const st = c.st;
+  st.res[st.team].push(ok ? 1 : 0);
+  if (ok) c.gain.films[st.team] += c.cfg.sFilm;
+  st.i++; st.pick = null;
+  if (st.i >= filmRounds(c, st.team)) endTurn(c);
 }
 function endTurn(c) {
   const st = c.st, items = c.deck[c.ph];
@@ -226,12 +237,17 @@ async function enter(code, team) {
   L.unsub = await sync.subscribe(code, (room) => {
     L.room = room;
     L.core = room && room.core ? JSON.parse(room.core) : null;
-    if (L.core && L.team != null && L.team >= nTeams(L.core)) L.team = null;
+    if (L.core && L.team != null) {
+      const o = room['eq' + L.team];
+      if (L.team >= nTeams(L.core) || (o && o !== ID)) { L.team = null; store.set('nb_yo', { code, team: null }); }
+      else if (!o) claim(L.team);
+    }
     render();
   });
 }
 function leave() {
   if (L.unsub) L.unsub();
+  if (L.code && L.team != null && L.core) sync.setKey(L.code, 'eq' + L.team, null);
   stopAudio();
   Object.assign(L, { unsub: null, code: null, team: null, room: null, core: null, screen: 'home', menu: false, err: '' });
   localStorage.removeItem('nb_yo');
@@ -242,9 +258,9 @@ function leave() {
 // ───────────────────────── Audio (fragmentos de iTunes) ─────────────────────────
 const audio = new Audio();
 audio.onended = () => { L.au.state = 'idle'; render(); };
-audio.onerror = () => { if (L.au.state !== 'idle') { L.au.state = 'error'; render(); } };
+audio.onerror = () => { if (L.au.state !== 'idle' && !audio.src.startsWith('data:')) { L.au.state = 'error'; render(); } };
 function stopAudio() { audio.pause(); L.au = { id: null, state: 'idle', found: '' }; }
-function itunes(term) {
+function jsonp(url) {
   return new Promise((res, rej) => {
     const cb = 'nb_cb_' + Math.random().toString(36).slice(2);
     const s = document.createElement('script');
@@ -252,34 +268,58 @@ function itunes(term) {
     const to = setTimeout(() => { done(); rej(new Error('timeout')); }, 8000);
     window[cb] = (d) => { done(); res(d); };
     s.onerror = () => { done(); rej(new Error('red')); };
-    s.src = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=music&entity=song&limit=5&country=ES&callback=${cb}`;
+    s.src = url + '&callback=' + cb;
     document.head.appendChild(s);
   });
 }
-async function togglePlay(id) {
+// Busca el fragmento en iTunes y, si falla, en Deezer. Se guarda para no repetir la búsqueda.
+const previews = new Map();
+function findPreview(id) {
+  let e = previews.get(id);
+  if (e) return e;
+  const song = CANCIONES[id], term = encodeURIComponent(`${song.t} ${song.a}`);
+  e = { ready: false, val: null };
+  e.promise = (async () => {
+    try {
+      const r = await fetch(`https://itunes.apple.com/search?term=${term}&media=music&entity=song&limit=5&country=ES`);
+      const hit = ((await r.json()).results || []).find((x) => x.previewUrl);
+      if (hit) return { url: hit.previewUrl, found: `${hit.trackName} — ${hit.artistName}` };
+    } catch { /* probamos con Deezer */ }
+    try {
+      const d = await jsonp(`https://api.deezer.com/search?q=${term}&limit=5&output=jsonp`);
+      const hit = (d.data || []).find((x) => x.preview);
+      if (hit) return { url: hit.preview, found: `${hit.title} — ${hit.artist.name}` };
+    } catch { /* sin fragmento */ }
+    return null;
+  })().then((v) => { e.ready = true; e.val = v; if (!v) previews.delete(id); return v; });
+  previews.set(id, e);
+  return e;
+}
+const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+function startAudio(id, v) {
+  audio.src = v.url;
+  L.au = { id, state: 'playing', found: v.found };
+  render();
+  // Si el móvil bloquea el sonido porque ya no cuenta como toque del usuario, basta con volver a pulsar.
+  audio.play().catch(() => { if (L.au.id === id && L.au.state === 'playing') { L.au.state = 'blocked'; render(); } });
+}
+function togglePlay(id) {
   const au = L.au;
   if (au.id === id && au.state === 'playing') { audio.pause(); au.state = 'paused'; return render(); }
-  if (au.id === id && au.state === 'paused') { audio.play(); au.state = 'playing'; return render(); }
-  if (au.id === id && au.state === 'idle' && audio.src) { audio.currentTime = 0; audio.play(); au.state = 'playing'; return render(); }
+  if (au.id === id && au.state === 'paused') { audio.play().catch(() => {}); au.state = 'playing'; return render(); }
+  const e = findPreview(id);
+  if (e.ready && e.val) return startAudio(id, e.val); // dentro del propio toque: el móvil lo permite
   L.au = { id, state: 'loading', found: '' };
   render();
-  try {
-    const song = CANCIONES[id];
-    const d = await itunes(`${song.t} ${song.a}`);
-    const hit = (d.results || []).find((r) => r.previewUrl);
-    if (L.au.id !== id) return;
-    if (!hit) throw new Error('sin fragmento');
-    audio.src = hit.previewUrl;
-    await audio.play();
-    L.au = { id, state: 'playing', found: `${hit.trackName} — ${hit.artistName}` };
-  } catch {
-    if (L.au.id === id) L.au = { id, state: 'error', found: '' };
-  }
-  render();
+  audio.src = SILENCE; audio.play().catch(() => {}); // desbloquea el audio en iPhone mientras llega el fragmento
+  e.promise.then((v) => {
+    if (L.au.id !== id || L.au.state !== 'loading') return;
+    if (v) startAudio(id, v); else { L.au = { id, state: 'error', found: '' }; render(); }
+  });
 }
 
 // ───────────────────────── Acciones ─────────────────────────
-const turnKey = (c) => `${c.ph}.${c.st.stage}.${c.st.team}.${c.st.i}.${c.st.clue}.${(c.st.queue || []).join('')}`;
+const turnKey = (c) => `${c.ph}.${c.st.stage}.${c.st.team}.${c.st.i}.${c.st.clue}.${c.st.pick}`;
 const roscoKey = (c) => `${c.st.turn}.${c.st.pos[c.st.turn]}.${c.st.running}`;
 
 const A = {
@@ -318,7 +358,20 @@ const A = {
     L.err = '';
     await enter(code, null);
   },
-  pick_team(el) { L.team = +el.dataset.t; L.menu = false; L.draft = null; store.set('nb_yo', { code: L.code, team: L.team }); },
+  async pick_team(el) {
+    const t = +el.dataset.t, old = L.team;
+    if (t !== old) {
+      if ((await claim(t)) !== ID) { alert('Ese equipo ya lo lleva otro móvil.'); return; }
+      L.team = t; L.draft = null;
+      store.set('nb_yo', { code: L.code, team: t });
+      if (old != null) sync.setKey(L.code, 'eq' + old, null);
+    }
+    L.menu = false;
+  },
+  free_teams() {
+    if (!confirm('Úsalo solo si un móvil se ha quedado colgado o ha salido sin avisar. ¿Liberar los equipos ocupados?')) return;
+    L.core.cfg.teams.forEach((_, t) => { if (taken(t)) sync.setKey(L.code, 'eq' + t, null); });
+  },
   menu() { L.menu = !L.menu; },
   leave() { if (confirm('¿Salir de esta sala en este dispositivo?')) leave(); },
   new_game() { leave(); L.screen = 'create'; },
@@ -373,7 +426,7 @@ const A = {
     mut((c2) => {
       if (c2.ph !== ph || c2.st.stage !== 'play' || turnKey(c2) !== k) return false;
       const st = c2.st;
-      c2.deck[ph][st.team][ph === 'films' ? st.queue[0] : st.i] = id;
+      c2.deck[ph][st.team][st.i] = id;
       st.clue = 0;
     });
   },
@@ -395,18 +448,19 @@ const A = {
   },
 
   // Películas
+  film_pick(el) {
+    const v = +el.dataset.v, k = turnKey(L.core);
+    mut((c) => {
+      if (c.ph !== 'films' || c.st.stage !== 'play' || turnKey(c) !== k || c.st.pick != null) return false;
+      c.st.pick = v;
+      c.st.endsAt = sync.now() + c.cfg.filmSecs * 1000;
+    });
+  },
   film(el) {
     const ok = el.dataset.v === '1', k = turnKey(L.core);
     mut((c) => {
-      if (c.ph !== 'films' || c.st.stage !== 'play' || turnKey(c) !== k) return false;
-      const st = c.st;
-      if (ok) {
-        st.res[st.team].push(1);
-        c.gain.films[st.team] += c.cfg.sFilm;
-        st.queue.shift();
-        if (!st.queue.length) endTurn(c);
-      } else if (st.queue.length > 1) st.queue.push(st.queue.shift());
-      else return false;
+      if (c.ph !== 'films' || c.st.stage !== 'play' || turnKey(c) !== k || c.st.pick == null) return false;
+      filmDone(c, ok);
     });
   },
 
@@ -515,7 +569,7 @@ function vCreate() {
       ${stepper('🎵 Canciones por miembro', 'songsPer', f.songsPer)}
       ${stepper('🕵️ Personajes por equipo', 'chars', f.chars)}
       ${stepper('🎬 Películas por equipo', 'films', f.films)}
-      ${stepper('🎬 Segundos para la mímica', 'filmSecs', f.filmSecs)}
+      ${stepper('🎬 Segundos por película', 'filmSecs', f.filmSecs)}
       ${stepper('✋ Rondas de STOP', 'stopRounds', f.stopRounds)}
       ${stepper('✋ Segundos por ronda', 'stopSecs', f.stopSecs)}
       ${stepper('✋ Categorías', 'stopCats', f.stopCats)}
@@ -542,7 +596,8 @@ function vTeam(c) {
   <main class="center">
     <p class="kicker">Sala</p><div class="code">${L.code}</div>
     <h2 class="title">¿De qué equipo es este móvil?</h2>
-    ${c.cfg.teams.map((t, i) => `<button class="btn big" style="background:${COLORS[i]}" data-act="pick_team" data-t="${i}">${esc(t.name)}</button>`).join('')}
+    ${c.cfg.teams.map((t, i) => `<button class="btn big" style="background:${COLORS[i]}" data-act="pick_team" data-t="${i}" ${taken(i) ? 'disabled' : ''}>${esc(t.name)}${taken(i) ? '<small>Ya lo lleva otro móvil</small>' : ''}</button>`).join('')}
+    ${c.cfg.teams.some((_, i) => taken(i)) ? '<button class="link" data-act="free_teams">Liberar equipos ocupados</button>' : ''}
     <button class="btn ghost" data-act="leave">Salir</button>
   </main>`;
 }
@@ -570,7 +625,7 @@ function vMenu(c) {
     <p class="kicker">Sala</p><div class="code small">${L.code}</div>
     <button class="btn" data-act="share">Compartir enlace de la sala</button>
     <h3>Este móvil es de</h3>
-    <div class="row2">${c.cfg.teams.map((t, i) => `<button class="btn ${i === L.team ? '' : 'ghost'}" style="${i === L.team ? `background:${COLORS[i]}` : ''}" data-act="pick_team" data-t="${i}">${esc(t.name)}</button>`).join('')}</div>
+    <div class="row2">${c.cfg.teams.map((t, i) => `<button class="btn ${i === L.team ? '' : 'ghost'}" style="${i === L.team ? `background:${COLORS[i]}` : ''}" data-act="pick_team" data-t="${i}" ${taken(i) ? 'disabled' : ''}>${esc(t.name)}</button>`).join('')}</div>
     <h3>Corregir tiempos</h3>
     ${c.cfg.teams.map((t, i) => `
       <div class="adj"><span style="color:${COLORS[i]}">${esc(t.name)}</span>
@@ -586,7 +641,7 @@ function vLobby(c) {
   const lines = [
     hasPhase(c, 'songs') && `🎵 Canciones: ${d.songs.map((a) => a.length).join(' / ')}`,
     hasPhase(c, 'chars') && `🕵️ Personajes: ${d.chars[0].length} por equipo`,
-    hasPhase(c, 'films') && `🎬 Películas: ${d.films[0].length} por equipo en ${c.cfg.filmSecs} s`,
+    hasPhase(c, 'films') && `🎬 Películas: ${d.films[0].length / 4} por equipo, ${c.cfg.filmSecs} s cada una`,
     hasPhase(c, 'stop') && `✋ STOP: ${d.letters.length} rondas de ${c.cfg.stopSecs} s`,
     `⭕ Rosco: ${LETRAS.length} letras, ${c.cfg.base} s de salida`,
   ].filter(Boolean);
@@ -604,7 +659,7 @@ function vLobby(c) {
 const INTRO = {
   songs: (c) => `El equipo rival ve el título y os pone un fragmento. Cada canción acertada suma <b>${c.cfg.sSong} s</b> para el rosco. Una canción por turno; quien la adivina la dice en alto.`,
   chars: (c) => `El equipo rival os lee hasta 5 pistas de un personaje famoso. Si acertáis a la primera sumáis <b>${c.cfg.sChar[0]} s</b>; con cada pista extra el premio baja (${c.cfg.sChar.join(' · ')} s). Una sola respuesta por pista.`,
-  films: (c) => `Un miembro coge el móvil de su equipo y representa las películas sin hablar. Tenéis <b>${c.cfg.filmSecs} s</b> para todas; cada una acertada suma <b>${c.cfg.sFilm} s</b>. Se puede pasar y volver después.`,
+  films: (c) => `En cada ronda un mimo coge el móvil de su equipo, elige una película entre cuatro y la representa sin hablar. Hay <b>${c.cfg.filmSecs} s</b> por película y cada una acertada suma <b>${c.cfg.sFilm} s</b>. Una vez elegida no se puede cambiar.`,
   stop: (c) => `Todos los equipos a la vez. Sale una letra y rellenáis las casillas en <b>${c.cfg.stopSecs} s</b>. Luego se leen en alto: <b>2 puntos</b> si es válida y única, <b>1</b> si se repite, <b>0</b> si no vale. Cada punto es <b>${c.cfg.sStop} s</b>.`,
   rosco: () => `Cada equipo tiene su rosco y el tiempo que ha ganado. Un rival lee las preguntas. Si acertáis, seguís; si falláis o decís «pasapalabra», el reloj se para y juega el siguiente equipo. Gana quien más aciertos tenga.`,
 };
@@ -629,14 +684,14 @@ function vTurn(c) {
   const actor = films ? st.team : opTeam(c);
   const mine = L.team === actor;
   const what = { songs: 'canciones', chars: 'personajes', films: 'películas' }[c.ph];
-  const n = c.deck[c.ph][st.team].length;
+  const n = films ? filmRounds(c, st.team) : c.deck[c.ph][st.team].length;
   return `
   <main class="center">
     <p class="kicker">${PH[c.ph].icon} ${PH[c.ph].name}</p>
     <h2 class="title">Turno de ${tname(c, st.team)}</h2>
     <div class="card">
       ${films
-        ? `<p>${n} ${what}. El mimo de ${tname(c, st.team)} coge este móvil y el resto de su equipo no puede mirar la pantalla.</p>`
+        ? `<p>${n} ${what}, cada una con cuatro opciones a elegir. El mimo de ${tname(c, st.team)} coge este móvil y el resto de su equipo no puede mirar la pantalla.</p>`
         : `<p>${tname(c, st.team)} adivina ${n} ${what}. ${tname(c, actor)} maneja la app.</p>`}
     </div>
     ${mine
@@ -661,8 +716,10 @@ function vSongs(c) {
       <h2 class="title">${L.team === st.team ? '¡Escuchad y adivinad!' : 'Escuchando…'}</h2>
       ${dots(st.res[st.team], n)}${lastLine(c, 'Anterior')}</main>`;
   }
-  const id = list[st.i], s = CANCIONES[id], au = L.au.id === id ? L.au : { state: 'idle' };
-  const lbl = { idle: '▶ Reproducir fragmento', loading: 'Cargando…', playing: '⏸ Pausar', paused: '▶ Seguir', error: '▶ Reintentar' }[au.state];
+  const id = list[st.i], s = CANCIONES[id];
+  findPreview(id); // se busca ya, para que al pulsar suene al instante
+  const au = L.au.id === id ? L.au : { state: 'idle' };
+  const lbl = { idle: '▶ Reproducir fragmento', loading: 'Cargando…', playing: '⏸ Pausar', paused: '▶ Seguir', error: '▶ Reintentar', blocked: '▶ Pulsa otra vez para que suene' }[au.state];
   const yt = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(`${s.t} ${s.a}`);
   return `
   <main>${head}
@@ -708,22 +765,30 @@ function vChars(c) {
 }
 
 function vFilms(c) {
-  const st = c.st, list = c.deck.films[st.team], n = list.length, hits = st.res[st.team].length;
-  const head = `<p class="kicker">🎬 Mímica · ${tname(c, st.team)}</p><div class="clock" data-end="${st.endsAt}"></div>`;
+  const st = c.st, n = filmRounds(c, st.team), res = st.res[st.team];
+  const opts = c.deck.films[st.team].slice(st.i * 4, st.i * 4 + 4);
+  const head = `<p class="kicker">🎬 Película ${st.i + 1} de ${n} · ${tname(c, st.team)}</p>`;
   if (L.team !== st.team) {
-    return `<main class="center">${head}<h2 class="title">${hits} de ${n} acertadas</h2>
-      <p class="wait">${tname(c, st.team)} está haciendo mímica.</p></main>`;
+    return `<main class="center">${head}
+      ${st.pick == null ? '<div class="bigicon">🤔</div><h2 class="title">Eligiendo película…</h2>' : `<div class="clock" data-end="${st.endsAt}"></div><h2 class="title">¡Mímica en marcha!</h2>`}
+      ${dots(res, n)}</main>`;
+  }
+  if (st.pick == null) {
+    return `<main class="center">${head}
+      <h2 class="title">Elige la que vas a representar</h2>
+      <p class="hint">Solo para el mimo. El tiempo (${c.cfg.filmSecs} s) empieza al elegir y ya no se puede cambiar.</p>
+      ${opts.map((id, i) => `<button class="btn big" data-act="film_pick" data-v="${i}">${esc(PELICULAS[id])}</button>`).join('')}
+      ${dots(res, n)}</main>`;
   }
   return `
   <main class="center">${head}
-    <div class="card hero"><p class="hint">Solo para el mimo · quedan ${st.queue.length}</p>
-      <h2>${esc(PELICULAS[list[st.queue[0]]])}</h2>
-      <button class="link" data-act="swap">Cambiar película</button></div>
+    <div class="clock" data-end="${st.endsAt}"></div>
+    <div class="card hero"><p class="hint">Solo para el mimo</p><h2>${esc(PELICULAS[opts[st.pick]])}</h2></div>
     <div class="row2">
       <button class="btn big ok" data-act="film" data-v="1">✓ Acertada<small>+${c.cfg.sFilm} s</small></button>
-      <button class="btn big" data-act="film" data-v="0" ${st.queue.length > 1 ? '' : 'disabled'}>Pasar ↻</button>
+      <button class="btn big ko" data-act="film" data-v="0">✗ No acertada</button>
     </div>
-    <p class="hint">${hits} de ${n} acertadas</p>
+    ${dots(res, n)}
   </main>`;
 }
 
@@ -731,7 +796,7 @@ function vSum(c) {
   const ph = c.ph, st = c.st;
   const detail = (t) => {
     if (ph === 'stop') return `${sum(st.pts.map((r) => r[t]))} puntos`;
-    const n = c.deck[ph][t].length;
+    const n = ph === 'films' ? filmRounds(c, t) : c.deck[ph][t].length;
     if (ph === 'chars') return st.res[t].map((x) => (x ? x + 'ª' : '✗')).join(' · ') || '—';
     return `${st.res[t].filter(Boolean).length} de ${n}`;
   };
@@ -858,8 +923,9 @@ function vRosco(c) {
 }
 
 function view() {
-  if (L.screen === 'home') return { html: vHome() };
-  if (L.screen === 'create') return { html: vCreate() };
+  // Con clave, la pantalla no se redibuja mientras se escribe (si no, el móvil cierra el teclado).
+  if (L.screen === 'home') return { key: 'home|' + L.err, html: vHome() };
+  if (L.screen === 'create') return { key: 'create|' + L.adv + '|' + JSON.stringify({ ...L.form, teams: L.form.teams.map((t) => t.n) }), html: vCreate() };
   const c = L.core;
   if (!c) return { html: `<main class="center"><p class="loading">${L.room === null && L.unsub ? 'Esta sala ya no existe.' : 'Conectando con la sala…'}</p><button class="btn ghost" data-act="leave">Volver</button></main>` };
   if (L.team == null) return { html: vTeam(c) };
@@ -900,10 +966,10 @@ function tick() {
   const c = L.core, n = sync.now();
   if (c && L.screen === 'game' && Date.now() - lastAuto > 1200) {
     const st = c.st;
-    if (c.ph === 'films' && st.stage === 'play' && n >= st.endsAt) {
+    if (c.ph === 'films' && st.stage === 'play' && st.pick != null && n >= st.endsAt) {
       lastAuto = Date.now();
-      const tm = st.team;
-      mut((c2) => { if (c2.ph !== 'films' || c2.st.stage !== 'play' || c2.st.team !== tm || sync.now() < c2.st.endsAt) return false; endTurn(c2); });
+      const k = turnKey(c);
+      mut((c2) => { if (c2.ph !== 'films' || c2.st.stage !== 'play' || turnKey(c2) !== k) return false; filmDone(c2, false); });
     } else if (c.ph === 'stop' && st.stage === 'play' && n >= st.endsAt) {
       lastAuto = Date.now();
       const r = st.r;

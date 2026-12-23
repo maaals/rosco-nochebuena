@@ -66,17 +66,19 @@ export async function setKey(code, key, value) {
 }
 
 /** Lee-modifica-escribe atómico. fn(valorActual) devuelve el nuevo valor o undefined para no tocar. */
-export async function txKey(code, key, fn) {
+export async function txKey(code, key, fn, allowNull = false) {
   if (online) {
     await init();
     // Si la caché local aún no tiene el dato llega null: lo devolvemos tal cual
-    // para que el servidor reintente con el valor real.
-    return fb.runTransaction(fb.ref(db, `salas/${code}/${key}`), (cur) => (cur == null ? cur : fn(cur)));
+    // para que el servidor reintente con el valor real (salvo que la clave pueda no existir).
+    const r = await fb.runTransaction(fb.ref(db, `salas/${code}/${key}`), (cur) => (cur == null && !allowNull ? cur : fn(cur)));
+    return r.snapshot.val();
   }
   const room = readLocal(code) || {};
-  if (room[key] == null) return;
+  if (room[key] == null && !allowNull) return room[key];
   const next = fn(room[key]);
-  if (next === undefined) return;
+  if (next === undefined) return room[key];
   room[key] = next;
   writeLocal(code, room);
+  return next;
 }
