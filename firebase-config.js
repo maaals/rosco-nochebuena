@@ -1,0 +1,12 @@
+// Pega aquí la configuración de tu proyecto de Firebase (Realtime Database).
+// Mientras sea null, la app funciona en "modo local": solo sincroniza entre
+// pestañas del mismo navegador (sirve para probar, no para jugar con varios móviles).
+//
+// export const FIREBASE_CONFIG = {
+//   apiKey: '...',
+//   authDomain: '...',
+//   databaseURL: 'https://<proyecto>-default-rtdb.europe-west1.firebasedatabase.app',
+//   projectId: '...',
+//   appId: '...',
+// };
+export const FIREBASE_CONFIG = null;
